@@ -49,8 +49,10 @@ def client_fixture(db_session):
     # Override the dependency in the main application
     fastapi_app.dependency_overrides[get_db] = override_get_db
 
-    with TestClient(fastapi_app) as c:
-        yield c
-
-    # Clean up the dependency override
+    # Create client without context manager to avoid premature cleanup
+    client = TestClient(fastapi_app)
+    yield client
+    
+    # Clean up
+    client.close()
     fastapi_app.dependency_overrides.clear()

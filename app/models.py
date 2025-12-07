@@ -96,7 +96,8 @@ class MessageOut(BaseModel):
     
     model_config = {
         # Allows Pydantic to map the DB object (Message) fields to the Pydantic model
-        "populate_by_name": True 
+        "populate_by_name": True,
+        "from_attributes": True
     }
 
 class MessagesResponse(BaseModel):

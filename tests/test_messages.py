@@ -28,9 +28,10 @@ def seed_test_data(db: Session):
 def setup_messages(db_session: Session):
     """Seed data before each test."""
     seed_test_data(db_session)
+    db_session.flush()  # Ensure data is visible in the same transaction
     yield
 
-def test_messages_basic_listing_and_ordering(client_fixture: TestClient):
+def test_messages_basic_listing_and_ordering(setup_messages, client_fixture: TestClient):
     # Tests default limit (50) and required ordering (ts ASC, message_id ASC)
     response = client_fixture.get("/messages")
     assert response.status_code == 200
@@ -46,7 +47,7 @@ def test_messages_basic_listing_and_ordering(client_fixture: TestClient):
     assert data['data'][2]['message_id'] == 'm3'
     assert data['data'][3]['message_id'] == 'm4'
 
-def test_messages_pagination(client_fixture: TestClient):
+def test_messages_pagination(setup_messages, client_fixture: TestClient):
     # Tests limit=2, offset=1
     response = client_fixture.get("/messages?limit=2&offset=1")
     assert response.status_code == 200
@@ -61,9 +62,21 @@ def test_messages_pagination(client_fixture: TestClient):
     assert data['data'][0]['message_id'] == 'm1'
     assert data['data'][1]['message_id'] == 'm3'
 
-def test_messages_filter_by_from_msisdn(client_fixture: TestClient):
+def test_messages_filter_by_from_msisdn(setup_messages, client_fixture: TestClient):
     # Tests filter by 'from'
-    response = client_fixture.get("/messages?from=+919876543210")
+    # First, verify data exists without filter
+    all_messages = client_fixture.get("/messages")
+    print(f"\n=== ALL MESSAGES (no filter) ===")
+    print(f"Total: {all_messages.json()['total']}")
+    for msg in all_messages.json()['data']:
+        print(f"  - {msg['message_id']}: from={msg['from']}")
+    
+    # Now test with filter - use params dict to ensure proper encoding
+    response = client_fixture.get("/messages", params={"from": "+919876543210"})
+    print(f"\n=== FILTERED MESSAGES (from=+919876543210) ===")
+    print(f"Status: {response.status_code}")
+    print(f"Response: {response.json()}")
+    
     assert response.status_code == 200
     data = response.json()
     
@@ -74,7 +87,7 @@ def test_messages_filter_by_from_msisdn(client_fixture: TestClient):
     assert data['data'][0]['message_id'] == 'm2'
     assert data['data'][2]['message_id'] == 'm4'
 
-def test_messages_filter_by_since(client_fixture: TestClient):
+def test_messages_filter_by_since(setup_messages, client_fixture: TestClient):
     # Tests filter by 'since' (ts >= since)
     # Filter should exclude m2 (09:00)
     response = client_fixture.get("/messages?since=2025-01-15T09:30:00Z")
@@ -85,7 +98,7 @@ def test_messages_filter_by_since(client_fixture: TestClient):
     assert len(data['data']) == 3
     assert data['data'][0]['message_id'] == 'm1' # m1 (10:00) is first
 
-def test_messages_filter_by_q(client_fixture: TestClient):
+def test_messages_filter_by_q(setup_messages, client_fixture: TestClient):
     # Tests free-text search (case-insensitive substring)
     response = client_fixture.get("/messages?q=search")
     assert response.status_code == 200

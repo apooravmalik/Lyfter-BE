@@ -7,13 +7,17 @@ from typing import Callable, Any, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import func, distinct
 from datetime import datetime, timezone 
-
-# Import our custom modules
 from app.utils import verify_signature
 from app.config import settings
 from app.logging_utils import logger, setup_logging
 from app.storage import create_db_and_tables, is_db_ready, get_db
 from app.models import Message, WebhookMessage, MessageOut, MessagesResponse, StatsResponse, SenderCount
+from app.metrics import (
+    HTTP_REQUESTS_TOTAL,
+    WEBHOOK_REQUESTS_TOTAL,
+    REQUEST_LATENCY_MS,
+    get_metrics_content
+) 
 
 # Initialize application logger immediately
 setup_logging()
@@ -24,7 +28,7 @@ try:
     # 1. Check WEBHOOK_SECRET status (will be used by /health/ready)
     if not settings.WEBHOOK_SECRET:
         logger.error("WEBHOOK_SECRET environment variable is not set or is empty.")
-        # We don't exit here, but the /health/ready endpoint will return 503.
+        # If not set, /health/ready will fail (503), as required
     
     # 2. Database Initialization
     # Attempt to create tables. This serves as a connection test and schema application.
@@ -38,7 +42,7 @@ except Exception as e:
 
 # --- FastAPI App Instance ---
 app = FastAPI(
-    title="Message Webhook API",
+    title="Lyftr AI Webhook API",
     version="1.0.0",
     description="Containerized Webhook API for message ingestion and reporting.",
 )
@@ -52,7 +56,7 @@ async def log_requests_middleware(request: Request, call_next: Callable[[Request
     Middleware to handle:
     1. Generating a unique request_id.
     2. Measuring request latency.
-    3. Ensuring structured JSON logging for every request.
+    3. Ensuring structured JSON logging and Prometheus metric collection.
     """
     start_time = time.time()
     
@@ -67,9 +71,15 @@ async def log_requests_middleware(request: Request, call_next: Callable[[Request
         # Pass the request to the route handler
         response: Response = await call_next(request)
         
-        # 2. Log details after response is generated
+        # 2. Log details and METRICS update (Success/Non-Error path)
         process_time = time.time() - start_time
         latency_ms = int(process_time * 1000)
+        
+        # METRICS: Observe latency
+        REQUEST_LATENCY_MS.labels(path=request.url.path).observe(latency_ms)
+        
+        # METRICS: Increment HTTP total counter
+        HTTP_REQUESTS_TOTAL.labels(path=request.url.path, status=response.status_code).inc()
         
         # 3. Inject structured log keys into the logger context
         log_context = {
@@ -90,12 +100,18 @@ async def log_requests_middleware(request: Request, call_next: Callable[[Request
         process_time = time.time() - start_time
         latency_ms = int(process_time * 1000)
         
+        # METRICS: Observe latency (on crash)
+        REQUEST_LATENCY_MS.labels(path=request.url.path).observe(latency_ms)
+        
+        # METRICS: Increment HTTP total counter for 500 status
+        HTTP_REQUESTS_TOTAL.labels(path=request.url.path, status=500).inc()
+        
         # Log the error with all context
         log_context = {
             "request_id": request_id,
             "method": request.method,
             "path": request.url.path,
-            "status": 500, # Assuming unhandled exceptions result in 500
+            "status": 500,
             "latency_ms": latency_ms,
         }
         request_logger.error(f"Request failed with unhandled exception: {e}", exc_info=True, extra=log_context)
@@ -111,7 +127,7 @@ async def log_requests_middleware(request: Request, call_next: Callable[[Request
 @app.get("/health/live", status_code=status.HTTP_200_OK, tags=["Health"])
 async def health_live():
     """
-    Liveness probe: always returns 200 once the application is running. 
+    Liveness probe: always returns 200 once the application is running.
     """
     return {"status": "ok"}
 
@@ -119,7 +135,7 @@ async def health_live():
 async def health_ready():
     """
     Readiness probe: returns 200 only if DB is reachable/schema is applied and 
-    WEBHOOK_SECRET is set. Otherwise returns 503. 
+    WEBHOOK_SECRET is set. Otherwise returns 503.
     """
     # 1. Check WEBHOOK_SECRET
     if not settings.WEBHOOK_SECRET:
@@ -145,39 +161,33 @@ async def health_ready():
     "/webhook", 
     status_code=status.HTTP_200_OK, 
     tags=["Messages"],
-    dependencies=[Depends(verify_signature)] # Runs HMAC verification BEFORE processing the body
+    dependencies=[Depends(verify_signature)] # Runs HMAC verification
 )
 async def post_webhook(
     request: Request,
-    message: WebhookMessage, # FastAPI handles Pydantic validation here (returns 422 on failure)
+    message: WebhookMessage, # Handles Pydantic validation (422)
     db: Session = Depends(get_db)
 ):
     """
     Ingest inbound messages exactly once, validating signature and payload.
-    Returns 200 {"status": "ok"} on success or duplicate.
-    Returns 401 on invalid signature (handled by verify_signature dependency).
-    Returns 422 on invalid payload (handled by FastAPI/Pydantic).
     """
     
-    # Extract request logger context
     request_logger = logger.getChild(request.state.request_id)
-    
-    # Prepare data for insertion
     now_ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     
     # 1. Check for existence (Idempotency)
     existing_message = db.query(Message).filter(Message.message_id == message.message_id).first()
     
     if existing_message:
-        # Subsequent calls with the same message_id and valid signature:
-        # Must not insert a second row (enforced by the check).
-        # Must still return 200 {"status": "ok"} (idempotent).
-        
+        # Subsequent calls: Must still return 200 {"status": "ok"} (idempotent)
+        result = "duplicate"
         log_context = {
             "message_id": message.message_id,
             "dup": True,
-            "result": "duplicate"
+            "result": result
         }
+        # METRICS: Increment webhook counter
+        WEBHOOK_REQUESTS_TOTAL.labels(result=result).inc() 
         request_logger.info("Webhook received duplicate message.", extra=log_context)
         return {"status": "ok"}
     
@@ -187,34 +197,39 @@ async def post_webhook(
             message_id=message.message_id,
             from_msisdn=message.from_msisdn,
             to_msisdn=message.to_msisdn,
-            ts=message.ts.isoformat().replace("+00:00", "Z"), # Ensure UTC Z suffix for storage
+            ts=message.ts.isoformat().replace("+00:00", "Z"),
             text=message.text,
-            created_at=now_ts # Server time of insertion
+            created_at=now_ts
         )
         
         db.add(new_message)
         db.commit()
         
-        # First valid call for a given message_id: Insert a row and Return 200
+        result = "created"
         log_context = {
             "message_id": message.message_id,
             "dup": False,
-            "result": "created"
+            "result": result
         }
+        # METRICS: Increment webhook counter
+        WEBHOOK_REQUESTS_TOTAL.labels(result=result).inc()
         request_logger.info("Webhook successfully created new message.", extra=log_context)
         return {"status": "ok"}
         
     except Exception as e:
-        # Catch unexpected DB errors (e.g., if somehow the UNIQUE constraint failed unexpectedly)
         db.rollback()
         
+        # Handle cases where Pydantic passes but DB fails unexpectedly
+        result = "db_error"
         log_context = {
             "message_id": message.message_id,
             "dup": False,
-            "result": "db_error" # Custom result for unhandled persistence errors
+            "result": result
         }
+        # METRICS: Increment webhook counter
+        WEBHOOK_REQUESTS_TOTAL.labels(result=result).inc()
         request_logger.error(f"Failed to insert message into DB: {e}", exc_info=True, extra=log_context)
-        # We must not expose stack traces.
+        
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Error during persistence."
@@ -231,54 +246,38 @@ async def post_webhook(
 async def get_messages(
     db: Session = Depends(get_db),
     # Pagination Parameters
-    limit: int = Query(default=50, ge=1, le=100), # Default 50, Min 1, Max 100
-    offset: int = Query(default=0, ge=0), # Default 0, Min 0
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     
     # Filter Parameters
-    from_msisdn: Optional[str] = Query(default=None, alias="from"), # Filter by exact match
-    since: Optional[str] = Query(default=None), # Filter by ts >= since (ISO-8601)
-    q: Optional[str] = Query(default=None) # Free-text search in text (case-insensitive substring)
+    from_msisdn: Optional[str] = Query(default=None, alias="from"),
+    since: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None)
 ):
     """
     List stored messages with pagination and basic filters.
     Ordering: ts ASC, message_id ASC.
     """
     
-    # Start the base query
     query = db.query(Message)
 
-    # --- 1. Apply Filters ---
-    
-    # Filter by 'from_msisdn' exact match
+    # 1. Apply Filters
     if from_msisdn:
         query = query.filter(Message.from_msisdn == from_msisdn)
-
-    # Filter by 'since' timestamp (ts >= since)
     if since:
-        # We can rely on ISO-8601 string comparison since the format is standardized.
         query = query.filter(Message.ts >= since)
-
-    # Filter by 'q' (free-text search in text, case-insensitive substring)
     if q:
-        # Use SQLAlchemy's ilike for case-insensitive LIKE comparison (supported by SQLite)
         query = query.filter(Message.text.ilike(f"%{q}%"))
 
-    # --- 2. Calculate Total Count ---
-    # Total must reflect the count matching filters, ignoring limit/offset.
-    total_records = query.count()
+    # 2. Calculate Total Count
+    total_records = query.count() # Total must reflect the count matching filters
 
-    # --- 3. Apply Ordering, Offset, and Limit ---
-    
-    # Deterministic ordering: ORDER BY ts ASC, message_id ASC
+    # 3. Apply Ordering, Offset, and Limit
     query = query.order_by(Message.ts.asc(), Message.message_id.asc())
-    
-    # Apply pagination
     messages = query.offset(offset).limit(limit).all()
 
-    # --- 4. Format Response ---
-    
-    # Use the Pydantic model to format the output
-    message_out_data = [MessageOut.model_validate(msg, by_alias=True) for msg in messages]
+    # 4. Format Response (Pydantic ORM mode handles Message -> MessageOut)
+    message_out_data = [MessageOut.model_validate(msg, from_attributes=True) for msg in messages]
 
     return MessagesResponse(
         data=message_out_data,
@@ -302,10 +301,10 @@ async def get_stats(
     Provide simple message-level analytics.
     """
     
-    # 1. total_messages (Total count of all messages)
+    # 1. total_messages
     total_messages = db.query(Message).count()
     
-    # Check if there are any messages before running complex aggregations
+    # Check if there are any messages
     if total_messages == 0:
         return StatsResponse(
             total_messages=0, 
@@ -315,11 +314,10 @@ async def get_stats(
             last_message_ts=None
         )
 
-    # 2. senders_count (Count of unique 'from_msisdn')
+    # 2. senders_count
     senders_count = db.query(func.count(distinct(Message.from_msisdn))).scalar()
     
-    # 3. messages_per_sender (Top 10 senders, sorted by count desc)
-    # This query groups by sender, orders by count, and limits to 10
+    # 3. messages_per_sender (Top 10, sorted by count desc)
     top_senders_results = (
         db.query(
             Message.from_msisdn,
@@ -339,7 +337,7 @@ async def get_stats(
         for result in top_senders_results
     ]
     
-    # 4. first_message_ts (Min timestamp) and last_message_ts (Max timestamp)
+    # 4. first_message_ts and last_message_ts
     first_message_ts = db.query(func.min(Message.ts)).scalar()
     last_message_ts = db.query(func.max(Message.ts)).scalar()
     
@@ -351,6 +349,16 @@ async def get_stats(
         last_message_ts=last_message_ts
     )
 
-# @app.get("/metrics", status_code=status.HTTP_200_OK, tags=["Metrics"])
-# async def get_metrics():
-#     ...
+# --- Prometheus Metrics Endpoint (OPTIONAL) ---
+
+@app.get("/metrics", status_code=status.HTTP_200_OK, tags=["Metrics"])
+async def get_metrics():
+    """
+    Expose Prometheus-style metrics in the required text exposition format.
+    """
+    metrics_content = get_metrics_content()
+    
+    return Response(
+        content=metrics_content,
+        media_type="text/plain; version=0.0.4; charset=utf-8"
+    )

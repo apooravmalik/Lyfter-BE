@@ -1,0 +1,21 @@
+# docker-compose.yml
+
+version: '3.8'
+
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # Required environment variables (will be set in the evaluation script)
+      # For local testing, you must define these or use a .env file
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-testsecret}
+      DATABASE_URL: sqlite:////data/app.db
+      LOG_LEVEL: INFO
+    volumes:
+      # Mount a volume for the SQLite database file
+      - app_data:/data
+
+volumes:
+  app_data:
